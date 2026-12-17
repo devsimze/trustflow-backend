@@ -39,6 +39,34 @@ This directory fixes that two ways:
   the dashboard. Not used in CI, and separate from the root `docker-compose.yml` (which is
   scoped to backend runtime dependencies only).
 - `scripts/check-dashboard-drift.js` — the drift-check script described above.
+- `prometheus/alerts.yml` — alert rules. Each carries a `priority` label (P1/P2/P3) as well
+  as `severity`.
+- `alertmanager/alertmanager.yml` — routes alerts by priority and time of day (#1106).
+
+## Alert priority and paging (#1106)
+
+| priority | business hours     | outside business hours                  |
+| -------- | ------------------ | --------------------------------------- |
+| P1       | page               | page                                    |
+| P2       | page               | non-paging channel                      |
+| P3       | non-paging channel | held, sent when business hours start    |
+
+Business hours are 09:00-18:00 UTC, Monday to Friday, in `alertmanager.yml`. The backend's own
+dependency alerts (`health.dependency_alert` webhooks) apply the same tiers and send
+`priority` and `urgency` (`high` = page, `low` = don't) with every alert; their hours come
+from `ALERT_BUSINESS_HOURS`, `ALERT_BUSINESS_DAYS` and `ALERT_TIMEZONE`, and
+`ALERT_CHECK_PRIORITIES` changes a check's tier. Keep the two in step.
+
+## Synthetic webhook delivery check (#1105)
+
+When `SYNTHETIC_WEBHOOK_URL` and `SYNTHETIC_WEBHOOK_SECRET` are set, the backend queues a
+signed synthetic event through the outbox every `SYNTHETIC_WEBHOOK_INTERVAL_MS` and waits for
+it at its own standing endpoint, `POST /synthetic/webhook-delivery/receiver`. Results are
+exported as `synthetic_webhook_delivery_up`, `synthetic_webhook_checks_total`,
+`synthetic_webhook_delivery_duration_seconds` and
+`synthetic_webhook_last_check_timestamp_seconds`, alerted on in `alerts.yml`, and shown at
+`GET /synthetic/webhook-delivery` (503 when failing or stale). The synthetic event is only
+ever delivered to that endpoint, never to real subscribers.
 
 ## Changing the dashboard
 

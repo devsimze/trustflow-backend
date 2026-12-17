@@ -1,7 +1,11 @@
 # Alerting rules for local/dev use with monitoring/docker-compose.monitoring.yml.
-# Not wired to an Alertmanager here (none is provisioned in this repo) — these
-# rules are evaluated and exposed on Prometheus's own /alerts page so the
-# Soroban indexer's backlog is visible and alertable instead of silent (#894).
+# Routed by monitoring/alertmanager/alertmanager.yml (#1106).
+#
+# Every rule carries a `priority` label next to `severity` (#1106):
+#   P1 — outage: pages on-call at any hour.
+#   P2 — degraded: pages during business hours; outside them it goes to the
+#        non-paging channel instead.
+#   P3 — low priority: never pages; held until business hours.
 groups:
   - name: soroban-indexer
     rules:
@@ -10,6 +14,7 @@ groups:
         for: 5m
         labels:
           severity: warning
+          priority: P2
         annotations:
           summary: 'Soroban event indexer is falling behind the chain tip'
           description: >-
@@ -21,6 +26,7 @@ groups:
         expr: increase(soroban_indexer_lost_ledgers_total[15m]) > 0
         labels:
           severity: critical
+          priority: P1
         annotations:
           summary: 'Soroban event indexer permanently lost events'
           description: >-
@@ -29,3 +35,45 @@ groups:
             retention window and events in that ledger range are gone for
             good, not just delayed. Increase poll frequency, widen the RPC's
             retention window, or add a backfill from an archival source.
+
+  # #1105: end-to-end check of the webhook pipeline (outbox → relay → signed HTTP delivery).
+  - name: synthetic-webhook-delivery
+    rules:
+      - alert: SyntheticWebhookDeliveryFailing
+        expr: synthetic_webhook_delivery_up == 0
+        for: 10m
+        labels:
+          severity: critical
+          priority: P1
+        annotations:
+          summary: 'Synthetic webhook events are not being delivered'
+          description: >-
+            The synthetic webhook check has failed for 10+ minutes: an event queued
+            through the outbox did not reach the standing test endpoint in time.
+            Real subscribers are most likely not receiving webhooks either. Check
+            the outbox relay worker and GET /synthetic/webhook-delivery.
+
+      - alert: SyntheticWebhookCheckStale
+        expr: time() - synthetic_webhook_last_check_timestamp_seconds > 1800
+        labels:
+          severity: warning
+          priority: P2
+        annotations:
+          summary: 'Synthetic webhook check has stopped running'
+          description: >-
+            No synthetic webhook check has completed for 30+ minutes, so webhook
+            delivery is no longer being verified.
+
+      - alert: SyntheticWebhookDeliverySlow
+        expr: >-
+          histogram_quantile(0.9, sum by (le)
+          (rate(synthetic_webhook_delivery_duration_seconds_bucket[30m]))) > 30
+        for: 30m
+        labels:
+          severity: warning
+          priority: P3
+        annotations:
+          summary: 'Synthetic webhook deliveries are slow'
+          description: >-
+            90th percentile time from queueing a synthetic webhook event to its
+            delivery has been above 30s for 30+ minutes.

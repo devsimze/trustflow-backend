@@ -81,3 +81,50 @@ describe('HealthAlertMonitorService', () => {
     );
   });
 });
+
+describe('HealthAlertMonitorService routing by priority and time of day (#1106)', () => {
+  // 2026-12-16 is a Wednesday; business hours default to 09:00-18:00 UTC, Monday-Friday.
+  const WED_3AM = new Date('2026-12-16T03:00:00Z');
+  const WED_NOON = new Date('2026-12-16T12:00:00Z');
+
+  afterEach(() => jest.useRealTimers());
+
+  async function alertFor(check: string, at: Date) {
+    jest.useFakeTimers({ now: at, doNotFake: ['nextTick', 'setImmediate'] });
+    const health = {
+      check: jest.fn().mockResolvedValue({ status: 'ok', checks: { [check]: false }, uptime: 0 }),
+    } as unknown as HealthService;
+    const dispatch = jest.fn().mockResolvedValue(undefined);
+    await new HealthAlertMonitorService(health, {
+      dispatch,
+    } as unknown as WebhookService).runOnce();
+    return dispatch.mock.calls[0][1];
+  }
+
+  it('pages for an outage-level check at 3am', async () => {
+    await expect(alertFor('database', WED_3AM)).resolves.toMatchObject({
+      priority: 'P1',
+      urgency: 'high',
+      businessHours: false,
+    });
+  });
+
+  it('does not page for a degraded check at 3am, but does at noon', async () => {
+    await expect(alertFor('eventIngestion', WED_3AM)).resolves.toMatchObject({
+      priority: 'P2',
+      urgency: 'low',
+    });
+    await expect(alertFor('eventIngestion', WED_NOON)).resolves.toMatchObject({
+      priority: 'P2',
+      urgency: 'high',
+      businessHours: true,
+    });
+  });
+
+  it('never pages for a low-priority check', async () => {
+    await expect(alertFor('memory', WED_NOON)).resolves.toMatchObject({
+      priority: 'P3',
+      urgency: 'low',
+    });
+  });
+});

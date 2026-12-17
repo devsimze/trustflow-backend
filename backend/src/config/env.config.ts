@@ -1,4 +1,10 @@
 import { z } from 'zod';
+import {
+  assertTimeZone,
+  parseDays,
+  parseHoursRange,
+  parsePriorityOverrides,
+} from '../common/alerting/alert-routing';
 
 /**
  * Centralized environment variable validation using Zod.
@@ -155,6 +161,27 @@ const EnvSchema = z
       .positive()
       .default(30 * 60 * 1000)
       .describe('Minimum time between repeated alerts for a dependency that stays unhealthy'),
+
+    // #1106: time-of-day aware alert routing. P1 alerts always page; P2 page only inside
+    // business hours and go out as low urgency outside them; P3 never page.
+    ALERT_BUSINESS_HOURS: z
+      .string()
+      .default('09:00-18:00')
+      .describe('Local working hours as HH:MM-HH:MM; P2 alerts page only inside them'),
+    ALERT_BUSINESS_DAYS: z
+      .string()
+      .default('1-5')
+      .describe('ISO weekdays (1 = Monday) with business hours, e.g. "1-5" or "1,2,3,4,5,6"'),
+    ALERT_TIMEZONE: z
+      .string()
+      .default('UTC')
+      .describe('IANA time zone of ALERT_BUSINESS_HOURS, e.g. "Africa/Lagos"'),
+    ALERT_CHECK_PRIORITIES: z
+      .preprocess(blankToUndefined, z.string().optional())
+      .describe(
+        'Overrides the priority tier of health checks, e.g. "memory:P2,eventIngestion:P1". ' +
+          'Defaults: stellar/database/redis P1, eventIngestion/stellarProtocol P2, others P3.',
+      ),
 
     // Soroban RPC protocol version compatibility range (#980). The RPC node's reported
     // `protocolVersion` (from `getNetwork()`) is checked against this range at startup and on
@@ -432,6 +459,28 @@ const EnvSchema = z
         "How long a webhook subscription's previous signing secret stays accepted " +
         '(dual-signed alongside the new one) after a secret rotation (#984). Default 24 hours.',
       ),
+    // Synthetic webhook delivery check (#1105). Enabled by setting URL and SECRET together.
+    SYNTHETIC_WEBHOOK_URL: z
+      .preprocess(blankToUndefined, z.string().url().optional())
+      .describe(
+        'Publicly reachable URL of POST /synthetic/webhook-delivery/receiver on this deployment; ' +
+          'the standing endpoint the synthetic webhook event is delivered to. Unset disables the check.',
+      ),
+    SYNTHETIC_WEBHOOK_SECRET: z
+      .preprocess(blankToUndefined, z.string().min(16).optional())
+      .describe('Signing secret of the standing synthetic endpoint; must match on every replica'),
+    SYNTHETIC_WEBHOOK_INTERVAL_MS: z.coerce
+      .number()
+      .int()
+      .nonnegative()
+      .default(5 * 60 * 1000)
+      .describe('How often the synthetic webhook delivery check runs; 0 disables it'),
+    SYNTHETIC_WEBHOOK_TIMEOUT_MS: z.coerce
+      .number()
+      .int()
+      .positive()
+      .default(60_000)
+      .describe('How long a synthetic event may take to arrive before the check fails'),
     OUTBOX_RELAY_INTERVAL_MS: z.coerce.number().int().nonnegative().default(1000),
     OUTBOX_RELAY_BATCH_SIZE: z.coerce.number().int().positive().default(100),
     OUTBOX_RELAY_LEASE_MS: z.coerce.number().int().positive().default(30_000),
@@ -561,6 +610,26 @@ const EnvSchema = z
         'SOROBAN_PROTOCOL_MIN_VERSION',
         'SOROBAN_PROTOCOL_MIN_VERSION must not be greater than SOROBAN_PROTOCOL_MAX_VERSION',
       );
+    }
+
+    if (Boolean(data.SYNTHETIC_WEBHOOK_URL) !== Boolean(data.SYNTHETIC_WEBHOOK_SECRET)) {
+      issue(
+        'SYNTHETIC_WEBHOOK_URL',
+        'SYNTHETIC_WEBHOOK_URL and SYNTHETIC_WEBHOOK_SECRET must be set together',
+      );
+    }
+
+    for (const [key, check] of [
+      ['ALERT_BUSINESS_HOURS', () => parseHoursRange(data.ALERT_BUSINESS_HOURS)],
+      ['ALERT_BUSINESS_DAYS', () => parseDays(data.ALERT_BUSINESS_DAYS)],
+      ['ALERT_TIMEZONE', () => assertTimeZone(data.ALERT_TIMEZONE)],
+      ['ALERT_CHECK_PRIORITIES', () => parsePriorityOverrides(data.ALERT_CHECK_PRIORITIES)],
+    ] as const) {
+      try {
+        check();
+      } catch (error) {
+        issue(key, error instanceof Error ? error.message : String(error));
+      }
     }
 
     if (Boolean(data.SWAGGER_USER) !== Boolean(data.SWAGGER_PASSWORD)) {
