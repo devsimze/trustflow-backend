@@ -63,7 +63,7 @@ interface PushContent {
   body: string;
   /** In-app page with the full details. */
   url: string;
-  type: 'dispute' | 'milestone';
+  type: 'dispute' | 'milestone' | 'security';
 }
 
 @Injectable()
@@ -370,7 +370,13 @@ export class NotificationService {
     const body = this.buildTokenReuseEmailBody(address);
 
     const emailSent = await this.sendEmail(address, subject, body);
-    const pushSent = await this.sendPushNotification(address, subject, body);
+    const pushSent = await this.sendPushNotification(address, subject, {
+      body:
+        'An already-used session token for your wallet was presented again, so every device ' +
+        "using that session was signed out. If this wasn't you, review your recent activity.",
+      url: this.appUrl(),
+      type: 'security',
+    });
     return emailSent || pushSent;
   }
 
@@ -385,7 +391,13 @@ export class NotificationService {
     const body = this.buildAdminRoleGrantedEmailBody(address);
 
     const emailSent = await this.sendEmail(address, subject, body);
-    const pushSent = await this.sendPushNotification(address, subject, body);
+    const pushSent = await this.sendPushNotification(address, subject, {
+      body:
+        'Your wallet was granted TrustFlow admin access. If you did not expect this, ' +
+        'contact an existing admin immediately.',
+      url: this.appUrl(),
+      type: 'security',
+    });
     return emailSent || pushSent;
   }
 
