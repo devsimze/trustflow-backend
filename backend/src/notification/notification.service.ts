@@ -1,7 +1,26 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import * as https from 'https';
+import { Redis } from 'ioredis';
+import { REDIS_CLIENT } from '../common/redis/redis.module';
 import { withRetry, isRetryable } from '../webhook/retry.helper';
 import { config } from '../config/env.config';
+import {
+  fitPushPayload,
+  isPayloadTooLarge,
+  PUSH_PAYLOAD_LIMIT_BYTES,
+  PushPayload,
+} from './push-payload';
+
+/** Redis hash of the preferences a wallet has changed: `notifications:preferences:<address>`. */
+export const PREFERENCES_KEY_PREFIX = 'notifications:preferences:';
+
+const DEFAULT_PREFERENCES = {
+  emailEnabled: true,
+  pushEnabled: true,
+  disputeAlerts: true,
+  evidenceReminders: true,
+  milestoneNotifications: true,
+};
 
 export interface NotificationPreference {
   emailEnabled: boolean;
@@ -39,6 +58,14 @@ export interface DisputeNotificationData {
   evidenceDeadline?: string;
 }
 
+interface PushContent {
+  /** Plain text; push clients do not render HTML. */
+  body: string;
+  /** In-app page with the full details. */
+  url: string;
+  type: 'dispute' | 'milestone';
+}
+
 @Injectable()
 export class NotificationService {
   private readonly logger = new Logger(NotificationService.name);
@@ -47,13 +74,14 @@ export class NotificationService {
   private readonly pushServerKey: string;
   private readonly pushApiUrl: string;
 
-  private preferences = new Map<string, NotificationPreference>();
+  /** Holds preferences when Redis is not configured, and the last known ones if it fails. */
+  private readonly preferences = new Map<string, NotificationPreference>();
 
   /** Dead-letter record of deliveries that failed after retries (#931), newest last. */
   private readonly failedDeliveries: FailedNotificationDelivery[] = [];
   private static readonly MAX_FAILED_DELIVERIES = 1000;
 
-  constructor() {
+  constructor(@Optional() @Inject(REDIS_CLIENT) private readonly redis: Redis | null = null) {
     this.resendApiKey = process.env.RESEND_API_KEY || '';
     this.resendApiUrl = process.env.RESEND_API_URL || 'https://api.resend.com/emails';
     this.pushServerKey = process.env.PUSH_SERVER_KEY || '';
@@ -61,32 +89,56 @@ export class NotificationService {
   }
 
   /**
-   * Get notification preferences for a user address
+   * Get notification preferences for a user address.
+   *
+   * Always read from the shared store, never from a cache, so a change made through any
+   * replica applies to the very next notification (#1108).
    */
-  getPreferences(address: string): NotificationPreference {
-    return (
-      this.preferences.get(address) || {
-        emailEnabled: true,
-        pushEnabled: true,
-        disputeAlerts: true,
-        evidenceReminders: true,
-        milestoneNotifications: true,
+  async getPreferences(address: string): Promise<NotificationPreference> {
+    if (this.redis) {
+      try {
+        const stored = await this.redis.hgetall(`${PREFERENCES_KEY_PREFIX}${address}`);
+        const preferences: NotificationPreference = { ...DEFAULT_PREFERENCES };
+        for (const key of Object.keys(DEFAULT_PREFERENCES) as (keyof NotificationPreference)[]) {
+          if (stored[key] !== undefined) preferences[key] = stored[key] === '1';
+        }
+        this.preferences.set(address, preferences);
+        return { ...preferences };
+      } catch (error) {
+        this.logger.warn(
+          `Redis preference lookup failed, using last known preferences: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
       }
-    );
+    }
+    return { ...(this.preferences.get(address) ?? DEFAULT_PREFERENCES) };
   }
 
   /**
-   * Update notification preferences for a user address
+   * Update notification preferences for a user address.
+   *
+   * A failed Redis write is thrown rather than kept in memory: other replicas would go on
+   * using a channel the user was told is off.
    */
-  updatePreferences(
+  async updatePreferences(
     address: string,
     updates: Partial<NotificationPreference>,
-  ): NotificationPreference {
-    const current = this.getPreferences(address);
-    const updated = { ...current, ...updates };
-    this.preferences.set(address, updated);
+  ): Promise<NotificationPreference> {
+    const changed = Object.entries(updates).filter(([, value]) => value !== undefined);
+
+    if (this.redis && changed.length > 0) {
+      // Only the changed fields, so concurrent updates to different toggles both survive.
+      await this.redis.hset(
+        `${PREFERENCES_KEY_PREFIX}${address}`,
+        Object.fromEntries(changed.map(([key, value]) => [key, value ? '1' : '0'])),
+      );
+    }
+    const current = this.preferences.get(address) ?? DEFAULT_PREFERENCES;
+    this.preferences.set(address, { ...current, ...Object.fromEntries(changed) });
+
     this.logger.log(`Updated notification preferences for ${address}`);
-    return updated;
+    return this.getPreferences(address);
   }
 
   /**
@@ -121,7 +173,7 @@ export class NotificationService {
     address: string,
     data: DisputeNotificationData,
   ): Promise<boolean> {
-    const prefs = this.getPreferences(address);
+    const prefs = await this.getPreferences(address);
     // Short-circuit before expensive body rendering if opted out (#932)
     if (!prefs.evidenceReminders || (!prefs.emailEnabled && !prefs.pushEnabled)) {
       this.logger.debug(`Evidence reminders or channels disabled for ${address}; skipping template rendering`);
@@ -131,14 +183,14 @@ export class NotificationService {
     const subject = `URGENT: Evidence Required for Dispute ${data.escrowId}`;
     const body = this.buildEvidenceEmailBody(data, address === data.depositor ? 'depositor' : 'beneficiary');
 
-    let notified = false;
-    if (prefs.emailEnabled) {
-      notified = await this.sendEmail(address, subject, body);
-    }
-    if (prefs.pushEnabled) {
-      notified = (await this.sendPushNotification(address, subject, body)) || notified;
-    }
-    return notified;
+    return this.deliver(address, 'evidenceReminders', prefs, subject, body, {
+      body:
+        `Evidence is required for the dispute on escrow ${data.escrowId}` +
+        `${data.evidenceDeadline ? ` by ${data.evidenceDeadline}` : ''}. ` +
+        'Missing the deadline results in default forfeiture.',
+      url: this.appUrl('disputes', data.escrowId, 'evidence'),
+      type: 'dispute',
+    });
   }
 
   /**
@@ -149,7 +201,7 @@ export class NotificationService {
     data: DisputeNotificationData,
     role: 'depositor' | 'beneficiary',
   ): Promise<boolean> {
-    const prefs = this.getPreferences(address);
+    const prefs = await this.getPreferences(address);
     // Short-circuit before expensive body rendering if opted out (#932)
     if (!prefs.disputeAlerts || (!prefs.emailEnabled && !prefs.pushEnabled)) {
       this.logger.debug(`Dispute alerts or channels disabled for ${address}; skipping template rendering`);
@@ -159,12 +211,40 @@ export class NotificationService {
     const subject = `Dispute Escalated: Escrow ${data.escrowId}`;
     const body = this.buildDisputeEmailBody(data, role);
 
+    return this.deliver(address, 'disputeAlerts', prefs, subject, body, {
+      body:
+        `A dispute was raised on escrow ${data.escrowId} (${data.amountXLM} XLM).` +
+        `${data.reason ? ` Reason: ${data.reason}` : ''}`,
+      url: this.appUrl('disputes', data.escrowId),
+      type: 'dispute',
+    });
+  }
+
+  private appUrl(...path: string[]): string {
+    const base = (process.env.FRONTEND_URL || 'https://trustflow.xyz').replace(/\/+$/, '');
+    return [base, ...path.map(encodeURIComponent)].join('/');
+  }
+
+  /**
+   * Send over each enabled channel. Email retries can take seconds, so preferences are read
+   * again before the push: an opt-out made meanwhile must still stop it (#1108).
+   */
+  private async deliver(
+    address: string,
+    category: 'disputeAlerts' | 'evidenceReminders' | 'milestoneNotifications',
+    prefs: NotificationPreference,
+    subject: string,
+    html: string,
+    push: PushContent,
+  ): Promise<boolean> {
     let notified = false;
+    let current = prefs;
     if (prefs.emailEnabled) {
-      notified = await this.sendEmail(address, subject, body);
+      notified = await this.sendEmail(address, subject, html);
+      current = await this.getPreferences(address);
     }
-    if (prefs.pushEnabled) {
-      notified = (await this.sendPushNotification(address, subject, body)) || notified;
+    if (current[category] && current.pushEnabled) {
+      notified = (await this.sendPushNotification(address, subject, push)) || notified;
     }
     return notified;
   }
@@ -206,33 +286,45 @@ export class NotificationService {
   private async sendPushNotification(
     address: string,
     title: string,
-    body: string,
+    content: PushContent,
   ): Promise<boolean> {
     if (!this.pushServerKey) {
       this.logger.warn('Push server key not configured. Skipping push notification.');
       return false;
     }
 
-    try {
-      await withRetry(
-        () =>
-          this.sendPushRequest({
-            to: `/topics/user_${address}`,
-            notification: {
-              title,
-              body: body.substring(0, 100),
-              icon: '/icon-192x192.png',
-              click_action: process.env.FRONTEND_URL || 'https://trustflow.xyz',
-            },
-            data: {
-              type: 'dispute',
-              timestamp: new Date().toISOString(),
-            },
-          }),
+    const payload: PushPayload = {
+      to: `/topics/user_${address}`,
+      notification: {
+        title,
+        body: content.body,
+        icon: '/icon-192x192.png',
+        click_action: content.url,
+      },
+      data: {
+        type: content.type,
+        url: content.url,
+        timestamp: new Date().toISOString(),
+      },
+    };
+    const send = (limitBytes: number) =>
+      withRetry(
+        () => this.sendPushRequest(fitPushPayload(payload, limitBytes)),
         2,
         300,
         isRetryable,
       );
+
+    try {
+      try {
+        await send(PUSH_PAYLOAD_LIMIT_BYTES);
+      } catch (error) {
+        if (!isPayloadTooLarge(error)) throw error;
+        // The provider's limit is lower than the one we know about. A shorter push still beats
+        // none at all (#1107).
+        this.logger.warn(`Push payload for ${address} rejected as too large; retrying shortened`);
+        await send(PUSH_PAYLOAD_LIMIT_BYTES / 2);
+      }
       this.logger.log(`Push notification sent to ${address}: ${title}`);
       return true;
     } catch (error) {
@@ -305,7 +397,7 @@ export class NotificationService {
     address: string,
     data: MilestoneNotificationData,
   ): Promise<boolean> {
-    const prefs = this.getPreferences(address);
+    const prefs = await this.getPreferences(address);
     // Short-circuit first before building templates (#932)
     if (!prefs.milestoneNotifications || (!prefs.emailEnabled && !prefs.pushEnabled)) {
       this.logger.debug(`Milestone notifications or channels disabled for ${address}; skipping template rendering`);
@@ -315,14 +407,11 @@ export class NotificationService {
     const subject = `Milestone Update: ${data.gigTitle}`;
     const body = this.buildMilestoneEmailBody(data);
 
-    let notified = false;
-    if (prefs.emailEnabled) {
-      notified = await this.sendEmail(address, subject, body);
-    }
-    if (prefs.pushEnabled) {
-      notified = (await this.sendPushNotification(address, subject, body)) || notified;
-    }
-    return notified;
+    return this.deliver(address, 'milestoneNotifications', prefs, subject, body, {
+      body: `Milestone ${data.milestoneId}: ${data.status}${data.message ? `. ${data.message}` : ''}`,
+      url: this.appUrl('gigs', data.gigId),
+      type: 'milestone',
+    });
   }
 
   /**
@@ -537,7 +626,10 @@ export class NotificationService {
         res.on('data', chunk => (data += chunk));
         res.on('end', () => {
           if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-            resolve();
+            // FCM reports some rejections, including MessageTooBig, in a 200 response (#1107).
+            const fcmError = fcmErrorIn(data);
+            if (fcmError) reject(new Error(`FCM API rejected the message: ${fcmError}`));
+            else resolve();
           } else {
             reject(new Error(`HTTP ${res.statusCode}: FCM API returned: ${data}`));
           }
@@ -553,5 +645,19 @@ export class NotificationService {
       req.write(body);
       req.end();
     });
+  }
+}
+
+/** The error in a 2xx FCM response: `{ error }` for topics, `{ results: [{ error }] }` for tokens. */
+function fcmErrorIn(responseBody: string): string | undefined {
+  try {
+    const parsed = JSON.parse(responseBody) as {
+      error?: unknown;
+      results?: { error?: unknown }[];
+    } | null;
+    const error = parsed?.error ?? parsed?.results?.find(result => result.error)?.error;
+    return typeof error === 'string' ? error : undefined;
+  } catch {
+    return undefined; // not JSON, so nothing to learn from it
   }
 }
