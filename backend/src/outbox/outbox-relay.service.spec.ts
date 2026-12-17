@@ -31,6 +31,7 @@ describe('OutboxRelayService', () => {
   >;
   let publisher: { publish: jest.Mock };
   let dispatcher: { dispatch: jest.Mock };
+  let webhook: { deliver: jest.Mock };
   let metrics: { increment: jest.Mock };
   let relay: OutboxRelayService;
 
@@ -44,11 +45,12 @@ describe('OutboxRelayService', () => {
     } as never;
     publisher = { publish: jest.fn().mockResolvedValue(undefined) };
     dispatcher = { dispatch: jest.fn().mockResolvedValue(undefined) };
+    webhook = { deliver: jest.fn().mockResolvedValue(undefined) };
     metrics = { increment: jest.fn() };
     relay = new OutboxRelayService(
       outbox as unknown as OutboxService,
       publisher as unknown as OutboxPublisherService,
-      {} as WebhookService,
+      webhook as unknown as WebhookService,
       dispatcher as unknown as OutboxEventDispatcher,
       metrics as unknown as MetricsService,
     );
@@ -185,5 +187,40 @@ describe('OutboxRelayService', () => {
     expect(outbox.sendWebhook).toHaveBeenCalledTimes(1);
     // dispatcher.dispatch should still be called for the webhook clone
     expect(dispatcher.dispatch).toHaveBeenCalledTimes(2);
+  });
+
+  describe('webhook events claimed by the relay (#1105)', () => {
+    it('delivers them instead of only marking them delivered', async () => {
+      const e = event({ aggregateType: 'webhook' });
+      outbox.claimDue.mockResolvedValue([e]);
+
+      await relay.runOnce();
+
+      expect(webhook.deliver).toHaveBeenCalledWith(e.type, e.payload, e.dedupKey);
+      expect(outbox.markDelivered).toHaveBeenCalledWith(e);
+    });
+
+    it('retries when delivery fails, without marking them delivered', async () => {
+      const e = event({ aggregateType: 'webhook' });
+      const error = new Error('503');
+      outbox.claimDue.mockResolvedValue([e]);
+      webhook.deliver.mockRejectedValueOnce(error);
+
+      await relay.runOnce();
+
+      expect(outbox.retry).toHaveBeenCalledWith(e, error);
+      expect(outbox.markDelivered).not.toHaveBeenCalled();
+    });
+
+    it('keeps synthetic checks away from gateway and worker-queue consumers', async () => {
+      const e = event({ type: 'synthetic.webhook_delivery', aggregateType: 'webhook' });
+      outbox.claimDue.mockResolvedValue([e]);
+
+      await relay.runOnce();
+
+      expect(webhook.deliver).toHaveBeenCalledTimes(1);
+      expect(publisher.publish).not.toHaveBeenCalled();
+      expect(dispatcher.dispatch).not.toHaveBeenCalled();
+    });
   });
 });
