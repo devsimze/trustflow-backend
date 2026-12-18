@@ -37,9 +37,34 @@ export interface Gig {
   cancelledAt?: string;
   /** Set when a gig is soft-deleted; excluded from list/search results. */
   deletedAt?: string;
+  /**
+   * Set while the gig's deadline countdown is suspended (e.g. a dispute or deliverable
+   * revision is in progress). A paused gig gets no deadline reminders or overdue notices (#1101).
+   */
+  pausedAt?: string;
+  /**
+   * Total time (ms) spent in earlier, already-resumed pauses. The effective deadline is
+   * `respondBy + pausedDurationMs`, so time spent paused doesn't count down the deadline (#1101).
+   */
+  pausedDurationMs?: number;
   version: number;
   escrowId?: string;
   reservationId?: string;
+}
+
+/** True while the gig's deadline countdown is suspended (#1101). */
+export function isGigPaused(gig: Pick<Gig, 'pausedAt'>): boolean {
+  return typeof gig.pausedAt === 'string' && gig.pausedAt.length > 0;
+}
+
+/**
+ * The gig's deadline (epoch ms) adjusted for time already spent paused: `respondBy` pushed
+ * back by the accumulated `pausedDurationMs` of earlier, resumed pauses (#1101).
+ */
+export function effectiveDeadlineMs(gig: Pick<Gig, 'respondBy' | 'pausedDurationMs'>): number {
+  const pausedMs =
+    typeof gig.pausedDurationMs === 'number' && gig.pausedDurationMs > 0 ? gig.pausedDurationMs : 0;
+  return new Date(gig.respondBy).getTime() + pausedMs;
 }
 
 /** Webhook events emitted by the gig service and expiry sweep worker. */

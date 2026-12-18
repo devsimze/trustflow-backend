@@ -339,6 +339,55 @@ describe('MilestoneExpiryScheduler', () => {
     });
   });
 
+  // ─── Paused gigs (#1101) ──────────────────────────────────────────────────────
+
+  describe('paused gigs (#1101)', () => {
+    const HOUR = 60 * 60 * 1000;
+    const DAY = 24 * HOUR;
+
+    it('computes no reminders for a paused gig close to its deadline', () => {
+      const gig = makeGig({ respondBy: msFromNow(6 * HOUR), pausedAt: msFromNow(-HOUR) });
+      expect(scheduler.computeReminders(gig)).toEqual([]);
+    });
+
+    it('computes no overdue notice for a paused gig past its nominal deadline', () => {
+      const gig = makeGig({ respondBy: msFromNow(-2 * DAY), pausedAt: msFromNow(-3 * DAY) });
+      expect(scheduler.computeOverdue(gig)).toBeUndefined();
+    });
+
+    it('does not dispatch anything for a paused gig during a sweep', async () => {
+      const paused = makeGig({
+        id: 'paused',
+        respondBy: msFromNow(6 * HOUR),
+        pausedAt: msFromNow(-HOUR),
+      });
+      const active = makeGig({ id: 'active', respondBy: msFromNow(6 * HOUR) });
+      mockGigService.findByStatus.mockResolvedValue([paused, active]);
+
+      const dispatched = await scheduler.runSweep();
+
+      expect(dispatched.every(r => r.gigId === 'active')).toBe(true);
+      expect(dispatched.length).toBeGreaterThan(0);
+      const pausedCalls = mockGateway.emitMilestoneUpdate.mock.calls.filter(
+        ([gigId]) => gigId === 'paused',
+      );
+      expect(pausedCalls).toHaveLength(0);
+    });
+
+    it('pushes the deadline back by time already spent paused once resumed', () => {
+      // Nominal deadline is 6h away, but 5 days were spent paused earlier, so the effective
+      // deadline is ~5d6h away: only the 7d reminder applies, not 3d/24h.
+      const gig = makeGig({ respondBy: msFromNow(6 * HOUR), pausedDurationMs: 5 * DAY });
+      const labels = scheduler.computeReminders(gig).map(r => r.threshold);
+      expect(labels).toEqual(['7d']);
+    });
+
+    it('does not treat a resumed gig as overdue while its paused time still covers the gap', () => {
+      const gig = makeGig({ respondBy: msFromNow(-DAY), pausedDurationMs: 2 * DAY });
+      expect(scheduler.computeOverdue(gig)).toBeUndefined();
+    });
+  });
+
   // ─── REMINDER_THRESHOLDS_MS (exported constants) ─────────────────────────────
 
   describe('REMINDER_THRESHOLDS_MS', () => {

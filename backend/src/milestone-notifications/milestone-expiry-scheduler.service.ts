@@ -9,7 +9,7 @@ import {
 import { Redis } from 'ioredis';
 import { REDIS_CLIENT } from '../common/redis/redis.module';
 import { GigService } from '../gig/gig.service';
-import { GigStatus, Gig } from '../gig/gig.entity';
+import { GigStatus, Gig, effectiveDeadlineMs, isGigPaused } from '../gig/gig.entity';
 import { MetricsService } from '../monitoring/metrics.service';
 import { MilestoneNotificationsGateway } from './milestone-notifications.gateway';
 
@@ -157,6 +157,13 @@ export class MilestoneExpiryScheduler implements OnModuleInit, OnModuleDestroy {
       const openGigs = await this.gigService.findByStatus(GigStatus.OPEN);
 
       for (const gig of openGigs) {
+        // A paused gig's deadline isn't counting down, so neither reminders nor overdue
+        // notices apply until it's resumed (#1101).
+        if (isGigPaused(gig)) {
+          this.logger.debug(`Gig ${gig.id} is paused — skipping deadline reminders`);
+          continue;
+        }
+
         const reminders = await this.computeReminders(gig, now);
         for (const reminder of reminders) {
           const claimed = await this.claimReminder(reminder.gigId, reminder.threshold);
@@ -216,9 +223,16 @@ export class MilestoneExpiryScheduler implements OnModuleInit, OnModuleDestroy {
    * both to millisecond precision — never truncated to a calendar day — so a threshold
    * crossing is always exactly `threshold.ms` before the real deadline instant, regardless
    * of what time of day the deadline itself falls on (#972).
+   *
+   * A paused gig gets no reminders, and the deadline is shifted by any time already spent
+   * paused (`pausedDurationMs`), so reminders track the effective deadline (#1101).
    */
   computeReminders(gig: Gig, now: Date = new Date()): ReminderEvent[] {
-    const deadline = new Date(gig.respondBy).getTime();
+    // Paused gigs have no actively counting-down deadline (#1101).
+    if (isGigPaused(gig)) return [];
+
+    // Time spent in earlier pauses pushes the deadline back (#1101).
+    const deadline = effectiveDeadlineMs(gig);
     const msRemaining = deadline - now.getTime();
 
     if (msRemaining <= 0) {
@@ -255,7 +269,9 @@ export class MilestoneExpiryScheduler implements OnModuleInit, OnModuleDestroy {
    * tick for as long as the gig stays unresolved (#973).
    */
   computeOverdue(gig: Gig, now: Date = new Date()): OverdueEvent | undefined {
-    const deadline = new Date(gig.respondBy).getTime();
+    if (isGigPaused(gig)) return undefined;
+
+    const deadline = effectiveDeadlineMs(gig);
     const msOverdue = now.getTime() - deadline;
     if (msOverdue < 0) return undefined;
 

@@ -356,6 +356,57 @@ describe('WebhookService', () => {
     });
   });
 
+  // ─── Encryption at rest (#1103) ───────────────────────────────────────────
+
+  describe('registered endpoint storage (#1103)', () => {
+    // A public IP literal skips DNS resolution while still passing URL validation.
+    const ALERT_URL = 'https://93.184.216.34/api/webhooks/123/very-secret-token';
+    const SECRET = 'alert-signing-secret-123';
+
+    it('never holds the webhook URL or signing secret in plaintext', async () => {
+      await service.register('alerts', ALERT_URL, SECRET);
+
+      const stored = JSON.stringify([...(service as any).endpoints.values()]);
+      expect(stored).not.toContain('very-secret-token');
+      expect(stored).not.toContain('93.184.216.34');
+      expect(stored).not.toContain(SECRET);
+      expect(stored).toContain('enc:v1:');
+    });
+
+    it('decrypts the endpoint only for delivery', async () => {
+      const sendSpy = jest.spyOn(service as any, 'send').mockResolvedValue(undefined);
+
+      await service.register('alerts', ALERT_URL, SECRET);
+      await service.deliver('health.dependency_alert', { dependency: 'redis' });
+
+      expect(sendSpy).toHaveBeenCalledWith(
+        ALERT_URL,
+        expect.objectContaining({ event: 'health.dependency_alert' }),
+        SECRET,
+      );
+      sendSpy.mockRestore();
+    });
+
+    it('holds the synthetic check endpoint encrypted and decrypts it only for delivery', async () => {
+      const sendSpy = jest.spyOn(service as any, 'send').mockResolvedValue(undefined);
+      service.setSyntheticEndpoint({ url: ALERT_URL, secret: SECRET });
+
+      const stored = JSON.stringify((service as any).syntheticEndpoint);
+      expect(stored).not.toContain('very-secret-token');
+      expect(stored).not.toContain(SECRET);
+      expect(stored).toContain('enc:v1:');
+
+      await service.deliver('synthetic.webhook_delivery', { token: 't', expiresAt: Date.now() + 60_000 });
+
+      expect(sendSpy).toHaveBeenCalledWith(
+        ALERT_URL,
+        expect.objectContaining({ event: 'synthetic.webhook_delivery' }),
+        SECRET,
+      );
+      sendSpy.mockRestore();
+    });
+  });
+
   // ─── sendWithRetry() / retry behaviour ────────────────────────────────────
 
   describe('retry behaviour', () => {

@@ -55,14 +55,15 @@
     },
     {
       "id": 3,
-      "title": "Error ratio (errors / total requests)",
+      "title": "Error ratio (errors / user-facing requests, excl. health checks)",
+      "description": "Health-check (/health, /health/live, /health/ready) and Prometheus scrape (/metrics) routes are excluded from both numerator and denominator: they are high-volume and essentially never fail, so counting them dilutes the real user-facing error rate (#1104).",
       "type": "stat",
       "gridPos": { "h": 6, "w": 6, "x": 0, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "sum(rate(http_requests_errors_total[5m])) / clamp_min(sum(rate(http_requests_total[5m])), 1)",
+          "expr": "sum(rate(http_requests_errors_total{route!~\"/(health|metrics)(/.*)?\"}[5m])) / clamp_min(sum(rate(http_requests_total{route!~\"/(health|metrics)(/.*)?\"}[5m])), 0.001)",
           "refId": "A"
         }
       ],

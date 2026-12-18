@@ -32,7 +32,10 @@ This directory fixes that two ways:
   outcomes, IPFS unpin failures, Redis persistence-fallback counters, the gig expiry sweep,
   and the Soroban event indexer's backlog (ledger lag and permanently lost ledgers) — all
   sourced from metrics already exported at `/metrics`
-  (see `backend/src/monitoring/metrics.service.ts` for the full set).
+  (see `backend/src/monitoring/metrics.service.ts` for the full set). The error-ratio panel
+  excludes the `/health*` and `/metrics` routes from both numerator and denominator, so
+  high-volume, always-successful health checks and scrapes don't dilute the user-facing error
+  rate (#1104).
 - `grafana/provisioning/` — Grafana's dashboard-provider and datasource config.
 - `prometheus/prometheus.yml` — a minimal scrape config for local use.
 - `docker-compose.monitoring.yml` — optional local Grafana + Prometheus stack for working on

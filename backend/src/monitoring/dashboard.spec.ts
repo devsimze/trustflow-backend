@@ -103,6 +103,42 @@ describe('monitoring dashboard (#990)', () => {
         expect(unknown).toEqual([]);
       });
 
+      it('error-ratio queries exclude health-check and scrape routes (#1104)', () => {
+        const ratioExprs: string[] = [];
+        for (const panel of dashboard.panels) {
+          for (const target of panel.targets ?? []) {
+            if (
+              typeof target.expr === 'string' &&
+              target.expr.includes('http_requests_errors_total') &&
+              target.expr.includes('http_requests_total')
+            ) {
+              ratioExprs.push(target.expr);
+            }
+          }
+        }
+
+        for (const expr of ratioExprs) {
+          // Every request-counter selector in a ratio (numerator and denominator alike) must
+          // filter the synthetic routes out, or they dilute the user-facing error rate.
+          const selectors = [
+            ...expr.matchAll(/\b(http_requests(?:_errors)?_total)(\{[^}]*\})?\[/g),
+          ];
+          expect(selectors.length).toBeGreaterThanOrEqual(2);
+          for (const [, , labels] of selectors) {
+            expect(labels).toBeDefined();
+            const match = labels.match(/route!~"([^"]+)"/);
+            expect(match).not.toBeNull();
+            const excluded = new RegExp(`^(?:${match![1]})$`);
+            for (const route of ['/health', '/health/live', '/health/ready', '/metrics']) {
+              expect(excluded.test(route)).toBe(true);
+            }
+            for (const route of ['/api/escrows', '/gigs/:id', '/healthcare']) {
+              expect(excluded.test(route)).toBe(false);
+            }
+          }
+        }
+      });
+
       it('every panel query targets the provisioned Prometheus datasource', () => {
         for (const panel of dashboard.panels) {
           for (const target of panel.targets ?? []) {
